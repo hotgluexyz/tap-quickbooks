@@ -236,28 +236,47 @@ class GeneralLedgerReport(BaseReportStream):
                             # Remove identity columns from cols to avoid duplication
                             # Keep original order for non-identity columns
                             other_cols = [c for c in cols if c not in identity_cols]
-                            
-                            # Create batches: each batch includes identity_cols + a slice of other_cols
-                            column_batches = []
-                            for i in range(0, len(other_cols), batch_size):
-                                batch = identity_cols + other_cols[i:i+batch_size]
-                                column_batches.append(batch)
-                            
-                            batch_params_list = []
-                            for batch in column_batches:
-                                batch_params = params.copy()
-                                batch_params["columns"] = ",".join(batch)
-                                batch_params["start_date"] = error_start_date.strftime("%Y-%m-%d")
-                                batch_params["end_date"] = error_end_date.strftime("%Y-%m-%d")
-                                batch_params_list.append(batch_params)
-                            
-                            with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch_params_list)) as executor:
-                                resp_batches = list(
-                                    executor.map(
-                                        lambda x: self.concurrent_get(report_entity="GeneralLedger", params=x),
-                                        batch_params_list
+
+                            # Retry the whole day with a smaller column slice; ceiling is identity cols + 1 extra field
+                            while True:
+                                # Create batches: each batch includes identity_cols + a slice of other_cols
+                                column_batches = []
+                                for i in range(0, len(other_cols), batch_size):
+                                    batch = identity_cols + other_cols[i:i+batch_size]
+                                    column_batches.append(batch)
+
+                                batch_params_list = []
+                                for batch in column_batches:
+                                    batch_params = params.copy()
+                                    batch_params["columns"] = ",".join(batch)
+                                    batch_params["start_date"] = error_start_date.strftime("%Y-%m-%d")
+                                    batch_params["end_date"] = error_end_date.strftime("%Y-%m-%d")
+                                    batch_params_list.append(batch_params)
+
+                                with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch_params_list)) as executor:
+                                    resp_batches = list(
+                                        executor.map(
+                                            lambda x: self.concurrent_get(report_entity="GeneralLedger", params=x),
+                                            batch_params_list
+                                        )
                                     )
-                                )
+
+                                if any(
+                                    batch.get("error") == "Too much data for current period"
+                                    for batch in resp_batches
+                                ):
+                                    if batch_size == 1 or len(other_cols) <= 1:
+                                        raise Exception(
+                                            "Too much data for GeneralLedger on {} even after daily column batching".format(
+                                                error_start_date.strftime("%Y-%m-%d")
+                                            )
+                                        )
+                                    batch_size = max(1, batch_size // 2)
+                                    LOGGER.info(
+                                        f"GeneralLedger column batch overflow on {error_start_date.strftime('%Y-%m-%d')}; retrying with batch_size={batch_size}"
+                                    )
+                                    continue
+                                break
                             
                             # Dictionary to store rows by their identity key
                             # Key: tuple of identity column values, Value: list of row entries

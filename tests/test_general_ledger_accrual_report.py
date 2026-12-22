@@ -123,3 +123,25 @@ class TestGeneralLedgerAccrualReportFullSync:
         mock_get.assert_called()
         call_kwargs = mock_get.call_args
         assert call_kwargs.kwargs["params"]["accounting_method"] == "Accrual"
+
+    def test_daily_column_batch_overflow_retries_with_smaller_batches(
+        self, report, mock_qb, catalog_entry
+    ):
+        """Daily column batches that still overflow retry with fewer columns instead of crashing."""
+        mock_qb.gl_basic_fields = False
+        report.gl_daily = True
+
+        def fake_concurrent_get(report_entity, params):
+            columns = params["columns"].split(",")
+            if len(columns) > 16:
+                return {
+                    "error": "Too much data for current period",
+                    "start_date": params["start_date"],
+                    "end_date": params["end_date"],
+                }
+            return minimal_gl_report_response(params["start_date"])
+
+        with patch.object(report, "concurrent_get", side_effect=fake_concurrent_get):
+            records = list(report.sync(catalog_entry))
+
+        assert len(records) >= 1
